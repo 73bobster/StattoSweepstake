@@ -53,6 +53,35 @@ async function refreshLists() {
 }
 
 
+// Line-ups and injuries for the "deal players" step. The website used to ask API-Football for these itself from Cloudflare's shared IPs, which get
+// throttled ("per-minute limit reached"). Fetch them here (home IP) for the next ~36 hours of matches in our leagues and save them under the same
+// cache keys the website reads (lineups:<id> and injuries:<id>), refreshing before the website's own cache lifetimes (10 min / 3 h) run out.
+const POOL_LEAGUES = new Set([39, 40, 179, 180]);
+const lineupsAt = new Map(), injuriesAt = new Map();
+const putCache = (k, data) => sql("insert into api_cache(key, payload, fetched_at) values ($1, $2::jsonb, now()) on conflict (key) do update set payload = excluded.payload, fetched_at = now()", [k, JSON.stringify(data)]);
+async function refreshPools() {
+  const now = Date.now(); let n = 0;
+  for (let i = 0; i < 3; i++) {
+    const date = new Date(now + i * 86400e3).toISOString().slice(0, 10);
+    const row = (await sql('select payload::text as payload from api_cache where key = $1', [`fixtures:${date}`]))[0];
+    if (!row) continue;
+    for (const f of JSON.parse(row.payload)) {
+      const ko = new Date(f.kickoff).getTime();
+      if (!POOL_LEAGUES.has(f.league?.id) || finished(f.status?.short) || ko < now - 3600e3 || ko > now + 36 * 3600e3) continue;
+      if (n >= 12) return; // keep each cycle small
+      // line-ups appear about an hour before kick-off, so only look for them from 90 minutes out; every 8 min until they are out
+      if (ko - now < 90 * 60e3 && now - (lineupsAt.get(f.id) || 0) > 8 * 60e3) {
+        await putCache(`lineups:${f.id}`, await api(`/fixtures/lineups?fixture=${f.id}`)); lineupsAt.set(f.id, now); n++;
+        log(`  line-ups cached for ${f.teams.home.name} v ${f.teams.away.name}.`);
+      }
+      if (now - (injuriesAt.get(f.id) || 0) > 150 * 60e3) {
+        await putCache(`injuries:${f.id}`, await api(`/injuries?fixture=${f.id}`)); injuriesAt.set(f.id, now); n++;
+        log(`  injuries cached for ${f.teams.home.name} v ${f.teams.away.name}.`);
+      }
+    }
+  }
+}
+
 // The live board for MyTeamCompanion: ONE call ("live=all") returns every game in play worldwide with score, minute and events; we keep the UK and
 // European competitions. A game that has just finished drops out of "live=all", so those are fetched by id once to store the final score.
 async function refreshLive() {
@@ -72,6 +101,7 @@ async function refreshLive() {
 async function cycle() {
   try { await refreshLive(); } catch (e) { log(`  live board: ${e.message}`); }
   try { await refreshLists(); } catch (e) { log(`  match list: ${e.message}`); }
+  try { await refreshPools(); } catch (e) { log(`  line-ups/injuries: ${e.message}`); }
   const ids = await activeFixtures();
   if (!ids.length) { await beat(); return log('No active matches - idle (no API calls).'); }
   let saved = 0;
