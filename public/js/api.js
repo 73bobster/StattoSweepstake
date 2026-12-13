@@ -1,6 +1,6 @@
 // Data layer. Two interchangeable backends:
 //  - Neon (live): Neon Auth for sign-in, the Neon Data API (Postgres + row-level security) for data,
-//    and the /api/football Cloudflare Pages Function for API-Football (the key never reaches the browser)
+//    and the /api/football Cloudflare Pages Function (football data comes from the shared football-data database)
 //  - Demo (no setup): localStorage + a scripted fake match, so the whole flow can be tried instantly
 
 import { draftTurn } from './draw.js';
@@ -72,9 +72,6 @@ async function createNeonApi(cfg) {
     async createSweepstake({ name, displayName, fixture, rules, awards, drawConfig, members = [] }) {
       return mapSweep(must(await client.rpc('create_sweepstake', { p_name: name, p_display_name: displayName, p_fixture_id: fixture.id, p_fixture: fixture, p_rules: rules, p_awards: awards, p_draw_config: drawConfig, p_members: members })));
     },
-    squadStatus: () => fn({ action: 'squadStatus' }),
-    seedSquads: () => fn({ action: 'seedSquads' }),
-    apiStatus: () => fn({ action: 'apiStatus' }),
     whoami: async () => (await fn({ action: 'whoami' })).admin === true,
     updateSetup: async (id, drawConfig, rules) => must(await client.rpc('update_setup', { p_sweepstake: id, p_draw_config: drawConfig, p_rules: rules })),
     setMembers: async (id, members) => must(await client.rpc('set_virtual_members', { p_sweepstake: id, p_members: members })),
@@ -226,9 +223,6 @@ function createDemoApi() {
       members.filter((m) => (m.name || '').trim()).forEach((m) => d.members.push({ id: uid(), sweepId: s.id, userId: 'v:' + uid(), name: m.name.trim().slice(0, 30), isHost: false, kind: m.kind === 'cpu' ? 'cpu' : 'local' }));
       write(d); return s;
     },
-    async squadStatus() { return { leagues: [], complete: true }; },
-    async seedSquads() { return { leagues: [], complete: true }; },
-    async apiStatus() { throw new Error('Needs the live site'); },
     async whoami() { return false; },
     async updateSetup(id, drawConfig, rules) { const d = db(); const s = d.sweeps.find((x) => x.id === id); s.drawConfig = drawConfig; s.rules = rules; write(d); },
     async setMembers(id, members) {
