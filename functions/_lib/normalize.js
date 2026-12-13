@@ -1,4 +1,4 @@
-// Shared by the Pages Function and the home poller (tools/poller.mjs): turns API-Football fixture objects into our compact shape.
+// Used by the Pages Function: turns API-Football fixture objects into our compact shape.
 // API-Football sometimes returns HTML-escaped text (O&apos;Donnell); store and show it as plain text.
 const ENT = { '&apos;': "'", '&#39;': "'", '&#x27;': "'", '&quot;': '"', '&amp;': '&' };
 export const unescapeDeep = (v) => typeof v === 'string' ? v.replace(/&(apos|#39|#x27|quot|amp);/g, (m) => ENT[m]) : Array.isArray(v) ? v.map(unescapeDeep) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, unescapeDeep(x)])) : v;
@@ -58,13 +58,4 @@ export function stamp(prev, next, now = new Date().toISOString()) {
   next.events = (next.events || []).map((e) => ({ ...e, at: old.get(k(e)) || now }));
   if (next.lineups) next.lineupsAt = prev?.lineupsAt || now;
   return next;
-}
-
-/** One row for public.live_board (the all-live-games board read by MyTeamCompanion). Line-ups are left out to keep rows small. */
-export const LIVE_LEAGUES = new Set([39, 40, 41, 42, 45, 48, 179, 180, 181, 183, 184, 2, 3, 848]);
-export const IN_PLAY = ['1H', 'HT', '2H', 'ET', 'BT', 'P', 'INT', 'LIVE'];
-export function normLive(f) {
-  const st = normState(f);
-  delete st.lineups;
-  return { fixture_id: st.id, league_id: st.league.id, kickoff: st.kickoff, state: st };
 }

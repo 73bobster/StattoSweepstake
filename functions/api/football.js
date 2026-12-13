@@ -168,7 +168,7 @@ export async function onRequestPost({ request, env }) {
       // body.squadOnly: deal from the full squads even if line-ups are out (saves an API call too)
       let lu = { data: null, fetchedAt: null }, lineups = null;
       if (!body.squadOnly) {
-        // Line-ups already saved with the match state (by the home poller or an earlier visit) cost no API call.
+        // Line-ups already saved with the match state (from football-data or an earlier visit) cost no API call.
         const sRow = (await sql('select state::text as state, updated_at::text as at from fixture_state where fixture_id = $1', [id]))[0];
         const fromState = sRow ? JSON.parse(sRow.state).lineups : null;
         if (fromState?.home && fromState?.away) { lineups = fromState; lu = { data: null, fetchedAt: sRow.at }; }
@@ -200,29 +200,45 @@ export async function onRequestPost({ request, env }) {
       return json({ source, players, excluded, injuriesError, fetchedAt: lu.fetchedAt });
     }
 
+    /** Live/finished state of one match from the shared football-data database (kept current by its live loop). Null when it has nothing good enough. */
+    async function stateFromFootballDb(id, prev) {
+      if (!env.FOOTBALL_DATABASE_URL) return null;
+      try {
+        const row = (await makeSql(env.FOOTBALL_DATABASE_URL)('select state::text as state, status_short, (events_at is not null)::text as has_events, extract(epoch from (now() - updated_at))::text as age from ref.v_fixture_state where fixture_id = $1', [String(id)]))[0];
+        if (!row) return null;
+        const st = JSON.parse(row.state), short = st.status?.short, toKickoff = st.kickoff ? new Date(st.kickoff).getTime() - Date.now() : null;
+        let ok;
+        if (finished(short)) ok = row.has_events === 'true'; // finished but events not loaded yet: ask the API for them
+        else if (short === 'NS') ok = (toKickoff !== null && toKickoff > 2 * 3600e3) || !!st.lineups; // near kick-off we want the line-ups
+        else ok = Number(row.age) < 150; // in play: only if the live loop is keeping it fresh
+        return ok ? stamp(prev, st) : null;
+      } catch { return null; } // football-data unreachable: use the cache / API path below
+    }
+
     if (action === 'state') {
       const id = Number(body.fixtureId);
       if (!id) return json({ error: 'Missing fixtureId' }, 400);
       const ex = (await sql('select state::text as state, extract(epoch from (now() - updated_at))::text as age from fixture_state where fixture_id = $1', [id]))[0];
       const prev = ex ? JSON.parse(ex.state) : null;
+      const shared = await stateFromFootballDb(id, prev);
+      if (shared) {
+        await sql('insert into fixture_state(fixture_id, state, updated_at) values ($1, $2::jsonb, now()) on conflict (fixture_id) do update set state = excluded.state, updated_at = now()', [id, JSON.stringify(shared)]);
+        return json({ state: shared, fetchedAt: new Date().toISOString(), via: 'football-data' });
+      }
       const st = prev?.status?.short;
       const kickoff = prev?.kickoff ? new Date(prev.kickoff).getTime() : null;
       let ttl = 300; // live: one API call per 5 minutes shared by everyone (~20 calls for a whole match)
       if (st && finished(st)) ttl = 7 * 24 * 3600;
       else if (st === 'NS' && kickoff && kickoff - Date.now() > 2 * 3600e3) ttl = 30 * 60;
       else if (st === 'NS' && kickoff && kickoff - Date.now() > 0) ttl = 5 * 60;
-      // The home poller (tools/poller.mjs) refreshes live games every minute and writes a heartbeat. While it is alive nobody needs to
-      // force a direct API call; once it stops (age > 150s) the normal cache rules below take over and this function calls the API itself.
-      const hb = (await sql("select extract(epoch from (now() - fetched_at))::text as age from api_cache where key = 'poller:heartbeat'"))[0];
-      const pollerAlive = !!hb && Number(hb.age) < 150;
-      const force = !!body.force && !pollerAlive && !(st && finished(st)) && (!ex || Number(ex.age) > 45);
+      const force = !!body.force && !(st && finished(st)) && (!ex || Number(ex.age) > 45);
       const r = await cached(`state:${id}`, ttl, async () => {
         const resp = await call(`/fixtures?id=${id}`);
         if (!resp?.length) throw new Error('Fixture not found');
         return stamp(prev, normState(resp[0]));
       }, force);
       if (r.fresh) await sql('insert into fixture_state(fixture_id, state, updated_at) values ($1, $2::jsonb, now()) on conflict (fixture_id) do update set state = excluded.state, updated_at = now()', [id, JSON.stringify(r.data)]);
-      return json({ state: r.data, fetchedAt: r.fetchedAt, via: pollerAlive && !r.fresh ? 'poller' : 'direct' });
+      return json({ state: r.data, fetchedAt: r.fetchedAt, via: 'direct' });
     }
 
     if (action === 'whoami') return json({ admin: isAdmin });

@@ -12,10 +12,19 @@ async function token(claims) {
 }
 
 const calls = [];
+let fdFail = false; const fdRows = {};
 globalThis.fetch = async (url, init) => {
   url = String(url);
   const ok = (o) => new Response(JSON.stringify(o), { status: 200 });
   if (url.includes('jwks')) return ok({ keys: [jwk] });
+  if (url.endsWith('/sql') && url.includes('ep-fd-')) { // the shared football-data database
+    const { query, params } = JSON.parse(init.body);
+    assert.ok(query.includes('ref.v_fixture_state'));
+    calls.push('fd:' + params[0]);
+    if (fdFail) return new Response('nope', { status: 500 });
+    const row = fdRows[params[0]];
+    return ok({ rows: row ? [row] : [] });
+  }
   if (url.endsWith('/sql')) {
     const { query } = JSON.parse(init.body);
     calls.push(query.slice(0, 40));
@@ -50,5 +59,23 @@ r = await onRequestPost({ request: req({ action: 'pool', fixtureId: 1, homeId: 1
 j = await r.json(); assert.equal(j.source, 'squads'); assert.equal(j.players[0].role, 'ATT'); assert.equal(j.players.length, 2);
 r = await onRequestPost({ request: req({ action: 'state', fixtureId: 1 }, good), env });
 j = await r.json(); assert.equal(j.state.events[0].detail, 'Normal Goal'); assert.equal(j.state.status.short, '1H');
+
+// --- state from football-data (no API call)
+const envFd = { ...env, FOOTBALL_DATABASE_URL: 'postgresql://u:p@ep-fd-pooler.c-2.eu-west-2.aws.neon.tech/neondb' };
+const mk = (short, extra = {}) => JSON.stringify({ id: 7, kickoff: new Date(Date.now() - 3600e3).toISOString(), status: { short, long: short, elapsed: 30 }, league: { id: 39 }, teams: { home: { id: 1, name: 'H' }, away: { id: 2, name: 'A' } }, goals: { home: 1, away: 0 }, events: [{ x: 10, e: null, team: 1, pid: 5, pname: 'X', type: 'Goal', detail: 'Normal Goal' }], ...extra });
+const apiCallsBefore = () => calls.filter((c) => c.includes('api-sports') && c.includes('/fixtures?id=7')).length;
+fdRows['7'] = { state: mk('2H'), status_short: '2H', has_events: 'true', age: '20' };
+r = await onRequestPost({ request: req({ action: 'state', fixtureId: 7 }, good), env: envFd });
+j = await r.json(); assert.equal(j.via, 'football-data'); assert.equal(j.state.events[0].pname, 'X'); assert.ok(j.state.events[0].at, 'events are stamped'); assert.equal(apiCallsBefore(), 0);
+fdRows['7'] = { state: mk('2H'), status_short: '2H', has_events: 'true', age: '400' }; // live loop has gone quiet -> API path
+r = await onRequestPost({ request: req({ action: 'state', fixtureId: 7 }, good), env: envFd });
+j = await r.json(); assert.equal(j.via, 'direct'); assert.equal(j.state.status.short, '1H'); // the stubbed API answer for any fixtures?id=
+fdRows['7'] = { state: mk('FT'), status_short: 'FT', has_events: 'false', age: '10' }; // finished, events not loaded -> API path
+r = await onRequestPost({ request: req({ action: 'state', fixtureId: 7 }, good), env: envFd });
+assert.equal((await r.json()).via, 'direct');
+fdFail = true; // football-data down -> API path, no error
+r = await onRequestPost({ request: req({ action: 'state', fixtureId: 7 }, good), env: envFd });
+assert.equal(r.status, 200);
+fdFail = false;
 r = await onRequestPost({ request: req({ action: 'nope' }, good), env }); assert.equal(r.status, 400);
 console.log('function tests passed;', calls.length, 'upstream/db calls');
