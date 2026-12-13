@@ -1,144 +1,43 @@
 // Cloudflare Pages Function: POST /api/football
-// The ONLY place the API-Football key lives. Browsers call this, never api-sports directly.
-// Results are cached in Neon so all friends share the same few API calls (free plan = 100 calls/day).
-// Squads are NOT fetched per game: they live in our own `squads` table (see seedSquads). The API is used only for
-// fixtures (what's on), line-ups and live match events (polled at most every 5 minutes for everyone together).
+// Every bit of football data comes from the shared football-data database (FOOTBALL_DATABASE_URL, loaded by the football-data repo).
+// This app never calls a football data provider itself, so there is nothing here to over-use or to disagree with the other apps.
 //
-// Secrets (Cloudflare Pages > Settings > Variables and Secrets): DATABASE_URL, API_FOOTBALL_KEY, FOOTBALL_DATABASE_URL (shared football-data DB)
+// Secrets (Cloudflare Pages > Settings > Variables and Secrets): DATABASE_URL (this app's own database), FOOTBALL_DATABASE_URL (shared football-data DB)
 // Plain variable (wrangler.toml): NEON_JWKS_URL
 import { verifyJwt } from '../_lib/jwt.js';
 import { makeSql } from '../_lib/neon.js';
-import { stamp, ROLE, finished, normFixtureRow, normLineups, normState, unescapeDeep } from '../_lib/normalize.js';
-
-const API = 'https://v3.football.api-sports.io';
-const DAILY_BUDGET = 95; // stop before the 100/day free limit
-const SEED_BUDGET = 70; // squad seeding never uses the last ~25 calls of the day - those are for fixtures and live matches
-// Leagues whose squads we keep in our own database: Premier League, Championship, Scottish Premiership, Scottish Championship
-const LEAGUES = { 39: { name: 'Premier League', teams: 20 }, 40: { name: 'Championship', teams: 24 }, 179: { name: 'Scottish Premiership', teams: 12 }, 180: { name: 'Scottish Championship', teams: 10 } };
-const SQUAD_MAX_AGE_DAYS = 30;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+import { stamp } from '../_lib/normalize.js';
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
+const photoOf = (id) => `https://media.api-sports.io/football/players/${id}.png`; // image host only, not an API call
 
 export async function onRequestPost({ request, env }) {
   try {
-    if (!env.DATABASE_URL || !env.API_FOOTBALL_KEY || !env.NEON_JWKS_URL) return json({ error: 'Server is not configured yet (missing secrets)' }, 503);
+    if (!env.DATABASE_URL || !env.FOOTBALL_DATABASE_URL || !env.NEON_JWKS_URL) return json({ error: 'Server is not configured yet (missing secrets)' }, 503);
     const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
     let claims; try { claims = await verifyJwt(token, env.NEON_JWKS_URL); } catch { return json({ error: 'Please sign in again' }, 401); }
     const isAdmin = String(env.ADMIN_USER_IDS || '').split(',').map((x) => x.trim()).filter(Boolean).includes(claims.sub); // the owner only: set in wrangler.toml
 
-    const sql = makeSql(env.DATABASE_URL);
+    const sql = makeSql(env.DATABASE_URL); // this app's own database
+    const fd = makeSql(env.FOOTBALL_DATABASE_URL); // shared football-data (read only use)
     const body = await request.json().catch(() => ({}));
 
-    const dailyLimit = Number(env.API_DAILY_LIMIT) || DAILY_BUDGET; // 7500 on API-Football Pro (wrangler.toml var); 95 on the free plan
-    async function call(path, raw = false) {
-      const [{ calls }] = await sql('insert into api_usage(day, calls) values ((now() at time zone \'utc\')::date, 1) on conflict (day) do update set calls = api_usage.calls + 1 returning calls::text as calls');
-      if (Number(calls) > (dailyLimit > 1000 ? dailyLimit - 50 : DAILY_BUDGET)) throw new Error('Daily API-Football budget reached - try again tomorrow');
-      const r = await fetch(API + path, { headers: { 'x-apisports-key': env.API_FOOTBALL_KEY } });
-      const j = await r.json();
-      const errs = j.errors && (Array.isArray(j.errors) ? j.errors : Object.values(j.errors));
-      if (errs && errs.length) { const m = String(errs[0]); throw new Error(/too many requests|per minute|rate ?limit/i.test(m) ? 'API-Football per-minute limit reached - wait a minute and try again.' : m); }
-      const response = unescapeDeep(j.response);
-      return raw ? { response, paging: j.paging } : response;
-    }
-
-    async function cached(key, ttlSec, load, force = false) {
-      const rows = await sql('select payload::text as payload, fetched_at::text as fetched_at, extract(epoch from (now() - fetched_at))::text as age from api_cache where key = $1', [key]);
-      const row = rows[0];
-      if (row && !force && Number(row.age) < ttlSec) return { data: JSON.parse(row.payload), fresh: false, fetchedAt: row.fetched_at };
-      try {
-        const data = await load();
-        await sql('insert into api_cache(key, payload, fetched_at) values ($1, $2::jsonb, now()) on conflict (key) do update set payload = excluded.payload, fetched_at = now()', [key, JSON.stringify(data)]);
-        return { data, fresh: true, fetchedAt: new Date().toISOString() };
-      } catch (e) {
-        if (row) return { data: JSON.parse(row.payload), fresh: false, fetchedAt: row.fetched_at }; // serve stale on failure/budget
-        throw e;
-      }
-    }
-
-    const normSquad = (resp) => (resp?.[0]?.players || []).map((p) => ({ id: p.id, name: p.name, number: p.number ?? null, photo: p.photo || `https://media.api-sports.io/football/players/${p.id}.png`, role: ROLE[p.position] || 'MID' }));
-
-    /** A team's squad from our own database; only if we've never stored it do we ask the API (and then keep it). */
-    /** A team's current squad from the shared football-data database (no API call). Null if it isn't loaded there. */
-    async function squadFromFootballDb(teamId) {
-      if (!env.FOOTBALL_DATABASE_URL) return null;
-      try {
-        const rows = await makeSql(env.FOOTBALL_DATABASE_URL)(`select pe.external_id as pid, coalesce(p.known_as, p.full_name) as name, se.shirt_number::text as number, se.position, p.photo_url, count(se.shirt_number) over ()::int as numbered
-          from ref.external_ids ce join ref.squad_entries se on se.club_id = ce.entity_id and se.season = (select max(season) from ref.squad_entries where club_id = ce.entity_id)
-          join ref.players p on p.id = se.player_id join ref.external_ids pe on pe.entity = 'player' and pe.entity_id = p.id and pe.provider = 'api-football'
-          where ce.entity = 'club' and ce.provider = 'api-football' and ce.external_id = $1`, [String(teamId)]);
-        // The season's squad rows come from everyone who appeared for the club, including players since sold or loaned out. Once the club's
-        // current squad has been loaded (shirt numbers), anyone without a number is not in it any more.
-        const current = rows.length && rows[0].numbered >= 15 ? rows.filter((r) => r.number != null) : rows;
-        if (current.length < 11) return null;
-        return current.map((r) => ({ id: Number(r.pid), name: r.name, number: r.number == null ? null : Number(r.number), photo: r.photo_url || `https://media.api-sports.io/football/players/${r.pid}.png`, role: ['GK', 'DEF', 'MID', 'ATT'].includes(r.position) ? r.position : 'MID' }));
-      } catch { return null; } // fall back to the old squads table / API
-    }
-
+    /** A team's current squad from football-data. Throws if the club isn't loaded there. */
     async function squadFor(teamId) {
-      const shared = await squadFromFootballDb(teamId);
-      if (shared) return shared;
-      const row = (await sql('select players::text as players from squads where team_id = $1 and players is not null', [teamId]))[0];
-      if (row) return JSON.parse(row.players);
-      const players = normSquad(await call(`/players/squads?team=${teamId}`));
-      await sql('insert into squads(team_id, players, fetched_at) values ($1, $2::jsonb, now()) on conflict (team_id) do update set players = excluded.players, fetched_at = now()', [teamId, JSON.stringify(players)]);
-      return players;
+      const rows = await fd(`select pe.external_id as pid, coalesce(p.known_as, p.full_name) as name, se.shirt_number::text as number, se.position, p.photo_url, count(se.shirt_number) over ()::int as numbered
+        from ref.external_ids ce join ref.squad_entries se on se.club_id = ce.entity_id and se.season = (select max(season) from ref.squad_entries where club_id = ce.entity_id)
+        join ref.players p on p.id = se.player_id join ref.external_ids pe on pe.entity = 'player' and pe.entity_id = p.id and pe.provider = 'api-football'
+        where ce.entity = 'club' and ce.provider = 'api-football' and ce.external_id = $1`, [String(teamId)]);
+      // The season's squad rows include players since sold or loaned out. Once the current squad has shirt numbers, anyone without one has left.
+      const current = rows.length && rows[0].numbered >= 15 ? rows.filter((r) => r.number != null) : rows;
+      if (current.length < 11) throw new Error("That team's squad isn't in the football data yet");
+      return current.map((r) => ({ id: Number(r.pid), name: r.name, number: r.number == null ? null : Number(r.number), photo: r.photo_url || photoOf(r.pid), role: ['GK', 'DEF', 'MID', 'ATT'].includes(r.position) ? r.position : 'MID' }));
     }
 
-    async function squadStatus() {
-      const rows = await sql('select league_id::text as league_id, count(*)::text as teams, count(players)::text as loaded, count(*) filter (where players is not null and fetched_at < now() - ($1 || \' days\')::interval)::text as stale from squads where league_id is not null group by league_id', [String(SQUAD_MAX_AGE_DAYS)]);
-      const by = Object.fromEntries(rows.map((r) => [r.league_id, r]));
-      const leagues = Object.entries(LEAGUES).map(([id, l]) => ({ id: Number(id), name: l.name, expected: l.teams, found: Number(by[id]?.teams || 0), loaded: Number(by[id]?.loaded || 0), stale: Number(by[id]?.stale || 0) }));
-      const used = Number((await sql('select coalesce(max(calls), 0)::text as calls from api_usage where day = (now() at time zone \'utc\')::date'))[0]?.calls || 0);
-      const complete = leagues.every((l) => l.loaded >= l.expected && l.stale === 0);
-      return { leagues, complete, callsToday: used, budget: SEED_BUDGET };
-    }
-
-    /**
-     * Fill our squads table in small, rate-limited batches (free plan = 10 calls/minute, 100/day).
-     *  1. find the teams: every club that plays in these four leagues in the next two weeks (fixtures-by-date, shared cache)
-     *  2. fetch each team's squad once, then keep it for 30 days
-     * Safe to call repeatedly: it only does work that's missing, and stops at SEED_BUDGET calls for the day.
-     */
-    async function seedSquads() {
-      const lock = await sql(`insert into api_cache(key, payload, fetched_at) values ('seed:lock', '{}'::jsonb, now()) on conflict (key) do update set fetched_at = now() where api_cache.fetched_at < now() - interval '50 seconds' returning key`);
-      if (!lock.length) return { ...(await squadStatus()), busy: true };
-      const pace = env.SEED_PACE_MS === undefined ? 6500 : Number(env.SEED_PACE_MS);
-      const MAX_CALLS = 6; let made = 0; let paused = '';
-      const usage = async () => Number((await sql('select coalesce(max(calls), 0)::text as calls from api_usage where day = (now() at time zone \'utc\')::date'))[0]?.calls || 0);
-      const canCall = async () => { if (made >= MAX_CALLS) return false; if ((await usage()) >= SEED_BUDGET) { paused = 'budget'; return false; } return true; };
-      const paced = async () => { if (made > 0 && pace) await sleep(pace); made++; };
-      try {
-        // 1. discover teams from upcoming fixtures
-        const days = Array.from({ length: 14 }, (_, i) => new Date(Date.now() + i * 86400e3).toISOString().slice(0, 10));
-        for (const date of days) {
-          let rows = (await sql('select payload::text as payload from api_cache where key = $1', [`fixtures:${date}`]))[0];
-          let list = rows ? JSON.parse(rows.payload) : null;
-          if (!list) {
-            if (!(await canCall())) break;
-            await paced();
-            const r = await cached(`fixtures:${date}`, 3 * 3600, async () => (await call(`/fixtures?date=${date}&timezone=Europe/London`)).map(normFixtureRow));
-            list = r.data;
-          }
-          for (const f of list) {
-            if (!LEAGUES[f.league.id]) continue;
-            for (const t of [f.teams.home, f.teams.away]) await sql('insert into squads(team_id, name, logo, league_id, league_name) values ($1, $2, $3, $4, $5) on conflict (team_id) do update set name = excluded.name, logo = excluded.logo, league_id = excluded.league_id, league_name = excluded.league_name', [t.id, t.name, t.logo, f.league.id, LEAGUES[f.league.id].name]);
-          }
-        }
-        // 2. squads for teams we know about but haven't loaded (or that have gone stale)
-        const todo = await sql('select team_id::text as team_id from squads where league_id is not null and (players is null or fetched_at < now() - ($1 || \' days\')::interval) order by (players is null) desc, league_id, team_id', [String(SQUAD_MAX_AGE_DAYS)]);
-        for (const t of todo) {
-          if (!(await canCall())) break;
-          await paced();
-          const players = normSquad(await call(`/players/squads?team=${t.team_id}`));
-          await sql('update squads set players = $2::jsonb, fetched_at = now() where team_id = $1', [t.team_id, JSON.stringify(players)]);
-        }
-      } catch (e) {
-        paused = e.message || 'error';
-      } finally {
-        await sql(`update api_cache set fetched_at = now() - interval '1 hour' where key = 'seed:lock'`);
-      }
-      return { ...(await squadStatus()), busy: false, paused, calls: made };
+    /** Full state of one match (score, minute, events, line-ups) in the compact shape the app uses; null if football-data doesn't have it. */
+    async function matchState(id) {
+      const row = (await fd('select state::text as state from ref.v_fixture_state where fixture_id = $1', [String(id)]))[0];
+      return row ? JSON.parse(row.state) : null;
     }
 
     const { action } = body;
@@ -146,33 +45,31 @@ export async function onRequestPost({ request, env }) {
     if (action === 'fixtures') {
       const date = String(body.date || '').match(/^\d{4}-\d{2}-\d{2}$/)?.[0];
       if (!date) return json({ error: 'Bad date' }, 400);
-      const today = new Date().toISOString().slice(0, 10);
-      const r = await cached(`fixtures:${date}`, date === today ? 30 * 60 : 3 * 3600, async () => (await call(`/fixtures?date=${date}&timezone=Europe/London`)).map(normFixtureRow));
-      return json({ fixtures: r.data, fetchedAt: r.fetchedAt });
+      const rows = await fd("select state::text as state from ref.v_fixture_state where (kickoff at time zone 'Europe/London')::date = $1::date order by kickoff, fixture_id", [date]);
+      const fixtures = rows.map((r) => { const s = JSON.parse(r.state); return { id: s.id, kickoff: s.kickoff, status: s.status, league: s.league, teams: s.teams, goals: s.goals }; });
+      return json({ fixtures, fetchedAt: new Date().toISOString() });
     }
 
-    if (action === 'search') { // find a team or league by name for favourites (cached a month: names rarely change)
+    if (action === 'search') { // find a team or league by name for favourites
       const kind = body.kind === 'league' ? 'league' : 'team';
       const q = String(body.q || '').replace(/[^a-zA-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
       if (q.length < 3) return json({ results: [] });
-      const r = await cached(`search:${kind}:${q.toLowerCase()}`, 30 * 86400, async () => {
-        const resp = (await call(`/${kind === 'league' ? 'leagues' : 'teams'}?search=${encodeURIComponent(q)}`)) || [];
-        return resp.map((x) => kind === 'league' ? { id: x.league.id, name: x.league.name, logo: x.league.logo, country: x.country?.name || '' } : { id: x.team.id, name: x.team.name, logo: x.team.logo, country: x.team.country || '' }).slice(0, 15);
-      });
-      return json({ results: r.data });
+      const rows = kind === 'league'
+        ? await fd(`select e.external_id as id, c.name, null as logo, coalesce(n.name, '') as country from ref.competitions c join ref.external_ids e on e.entity = 'competition' and e.provider = 'api-football' and e.entity_id = c.id
+            left join ref.nations n on n.code = c.nation_code where c.name ilike $1 order by length(c.name), c.name limit 15`, ['%' + q + '%'])
+        : await fd(`select e.external_id as id, c.name, c.logo_url as logo, coalesce(n.name, '') as country from ref.clubs c join ref.external_ids e on e.entity = 'club' and e.provider = 'api-football' and e.entity_id = c.id
+            left join ref.nations n on n.code = c.nation_code where c.name ilike $1 order by length(c.name), c.name limit 15`, ['%' + q + '%']);
+      return json({ results: rows.map((r) => ({ id: Number(r.id), name: r.name, logo: r.logo, country: r.country })) });
     }
+
     if (action === 'pool') {
       // Player pool for the draw: confirmed lineups if announced, otherwise the two squads.
       const id = Number(body.fixtureId), home = Number(body.homeId), away = Number(body.awayId);
       if (!id || !home || !away) return json({ error: 'Missing ids' }, 400);
-      // body.squadOnly: deal from the full squads even if line-ups are out (saves an API call too)
-      let lu = { data: null, fetchedAt: null }, lineups = null;
+      let lineups = null, fetchedAt = null; // body.squadOnly: deal from the full squads even if line-ups are out
       if (!body.squadOnly) {
-        // Line-ups already saved with the match state (from football-data or an earlier visit) cost no API call.
-        const sRow = (await sql('select state::text as state, updated_at::text as at from fixture_state where fixture_id = $1', [id]))[0];
-        const fromState = sRow ? JSON.parse(sRow.state).lineups : null;
-        if (fromState?.home && fromState?.away) { lineups = fromState; lu = { data: null, fetchedAt: sRow.at }; }
-        else { lu = await cached(`lineups:${id}`, 10 * 60, () => call(`/fixtures/lineups?fixture=${id}`), !!body.force); lineups = normLineups(lu.data, home); }
+        const st = await matchState(id);
+        if (st?.lineups?.home && st?.lineups?.away) { lineups = st.lineups; fetchedAt = new Date().toISOString(); }
       }
       let players, source;
       if (lineups) {
@@ -181,76 +78,37 @@ export async function onRequestPost({ request, env }) {
       } else {
         source = 'squads';
         players = [];
-        for (const [side, teamId] of [['home', home], ['away', away]]) {
-          (await squadFor(teamId)).forEach((p) => players.push({ ...p, bench: null, side, teamId }));
-        }
+        for (const [side, teamId] of [['home', home], ['away', away]]) (await squadFor(teamId)).forEach((p) => players.push({ ...p, bench: null, side, teamId }));
       }
-      // Leave out players the API lists as missing this fixture through injury/suspension ("Missing Fixture"; "Questionable" players stay in).
-      // Line-ups already exclude them. Best effort: if the injuries look-up fails (budget, coverage) we simply don't filter.
+      // Leave out players listed as missing this fixture through injury/suspension ("Missing Fixture"; "Questionable" players stay in).
+      // Line-ups already exclude them. Best effort: if the look-up fails we simply don't filter.
       let excluded = [], injuriesError = null;
       if (source === 'squads') {
         try {
-          const inj = await cached(`injuries:${id}`, 3 * 3600, () => call(`/injuries?fixture=${id}`)); // shared for 3 hours, never forced
-          const out = new Map((inj.data || []).filter((i) => i.player?.type === 'Missing Fixture').map((i) => [i.player.id, i.player.reason || 'Injured']));
+          const inj = await fd(`select pe.external_id as pid, i.reason from ref.injuries i join ref.external_ids fe on fe.entity = 'fixture' and fe.provider = 'api-football' and fe.entity_id = i.fixture_id
+            join ref.external_ids pe on pe.entity = 'player' and pe.provider = 'api-football' and pe.entity_id = i.player_id where fe.external_id = $1 and i.kind = 'Missing Fixture'`, [String(id)]);
+          const out = new Map(inj.map((i) => [Number(i.pid), i.reason || 'Injured']));
           excluded = players.filter((p) => out.has(p.id)).map((p) => ({ id: p.id, name: p.name, reason: out.get(p.id) }));
           players = players.filter((p) => !out.has(p.id));
         } catch (e) { injuriesError = String(e.message || e).slice(0, 120); /* keep everyone */ }
       }
-      players.forEach((p) => { p.photo = p.photo || `https://media.api-sports.io/football/players/${p.id}.png`; });
-      return json({ source, players, excluded, injuriesError, fetchedAt: lu.fetchedAt });
-    }
-
-    /** Live/finished state of one match from the shared football-data database (kept current by its live loop). Null when it has nothing good enough. */
-    async function stateFromFootballDb(id, prev) {
-      if (!env.FOOTBALL_DATABASE_URL) return null;
-      try {
-        const row = (await makeSql(env.FOOTBALL_DATABASE_URL)('select state::text as state, status_short, (events_at is not null)::text as has_events, extract(epoch from (now() - updated_at))::text as age from ref.v_fixture_state where fixture_id = $1', [String(id)]))[0];
-        if (!row) return null;
-        const st = JSON.parse(row.state), short = st.status?.short, toKickoff = st.kickoff ? new Date(st.kickoff).getTime() - Date.now() : null;
-        let ok;
-        if (finished(short)) ok = row.has_events === 'true'; // finished but events not loaded yet: ask the API for them
-        else if (short === 'NS') ok = (toKickoff !== null && toKickoff > 2 * 3600e3) || !!st.lineups; // near kick-off we want the line-ups
-        else ok = Number(row.age) < 150; // in play: only if the live loop is keeping it fresh
-        return ok ? stamp(prev, st) : null;
-      } catch { return null; } // football-data unreachable: use the cache / API path below
+      players.forEach((p) => { p.photo = p.photo || photoOf(p.id); });
+      return json({ source, players, excluded, injuriesError, fetchedAt });
     }
 
     if (action === 'state') {
       const id = Number(body.fixtureId);
       if (!id) return json({ error: 'Missing fixtureId' }, 400);
-      const ex = (await sql('select state::text as state, extract(epoch from (now() - updated_at))::text as age from fixture_state where fixture_id = $1', [id]))[0];
+      const ex = (await sql('select state::text as state from fixture_state where fixture_id = $1', [id]))[0];
       const prev = ex ? JSON.parse(ex.state) : null;
-      const shared = await stateFromFootballDb(id, prev);
-      if (shared) {
-        await sql('insert into fixture_state(fixture_id, state, updated_at) values ($1, $2::jsonb, now()) on conflict (fixture_id) do update set state = excluded.state, updated_at = now()', [id, JSON.stringify(shared)]);
-        return json({ state: shared, fetchedAt: new Date().toISOString(), via: 'football-data' });
-      }
-      const st = prev?.status?.short;
-      const kickoff = prev?.kickoff ? new Date(prev.kickoff).getTime() : null;
-      let ttl = 300; // live: one API call per 5 minutes shared by everyone (~20 calls for a whole match)
-      if (st && finished(st)) ttl = 7 * 24 * 3600;
-      else if (st === 'NS' && kickoff && kickoff - Date.now() > 2 * 3600e3) ttl = 30 * 60;
-      else if (st === 'NS' && kickoff && kickoff - Date.now() > 0) ttl = 5 * 60;
-      const force = !!body.force && !(st && finished(st)) && (!ex || Number(ex.age) > 45);
-      const r = await cached(`state:${id}`, ttl, async () => {
-        const resp = await call(`/fixtures?id=${id}`);
-        if (!resp?.length) throw new Error('Fixture not found');
-        return stamp(prev, normState(resp[0]));
-      }, force);
-      if (r.fresh) await sql('insert into fixture_state(fixture_id, state, updated_at) values ($1, $2::jsonb, now()) on conflict (fixture_id) do update set state = excluded.state, updated_at = now()', [id, JSON.stringify(r.data)]);
-      return json({ state: r.data, fetchedAt: r.fetchedAt, via: 'direct' });
+      const fresh = await matchState(id);
+      if (!fresh) { if (prev) return json({ state: prev, fetchedAt: null, via: 'saved' }); return json({ error: 'That match is not in the football data yet' }, 404); }
+      const st = stamp(prev, fresh);
+      await sql('insert into fixture_state(fixture_id, state, updated_at) values ($1, $2::jsonb, now()) on conflict (fixture_id) do update set state = excluded.state, updated_at = now()', [id, JSON.stringify(st)]);
+      return json({ state: st, fetchedAt: new Date().toISOString(), via: 'football-data' });
     }
 
     if (action === 'whoami') return json({ admin: isAdmin });
-    if (action === 'apiStatus') {
-      if (!isAdmin) return json({ error: 'Admin only' }, 403); // plan and quota of the key in use (never returns the key); /status is not metered by API-Football
-      const r = await fetch(API + '/status', { headers: { 'x-apisports-key': env.API_FOOTBALL_KEY } });
-      const j = await r.json();
-      const x = j.response || {};
-      return json({ plan: x.subscription?.plan ?? null, active: x.subscription?.active ?? null, end: x.subscription?.end ?? null, used: x.requests?.current ?? null, limitDay: x.requests?.limit_day ?? null, errors: j.errors || null, keyTail: String(env.API_FOOTBALL_KEY).slice(-4) });
-    }
-    if (action === 'squadStatus') return json(await squadStatus());
-    if (action === 'seedSquads') return json(await seedSquads());
 
     return json({ error: 'Unknown action' }, 400);
   } catch (e) {

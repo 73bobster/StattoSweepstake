@@ -12,20 +12,19 @@ Live at **https://stattosweepstake.cobaltpinksoftware.com** (same look, login an
 | Frontend | Static site in `public/` (no build step) - Manrope/Inter, light/dark theme, app colours |
 | Login | Neon Auth (Managed Better Auth): email + password, Google, or **play as guest** (name only) |
 | Database | Neon Postgres project `stattosweepstake`, accessed through the Neon Data API with row-level security (`db/schema.sql`) |
-| Football data | `functions/api/football.js` (Cloudflare Pages Function) - the only place the API-Football key lives |
+| Football data | `functions/api/football.js` (Cloudflare Pages Function) - reads the shared football-data database; this app never calls a football data provider |
 | Hosting | Cloudflare Pages, auto-deploys from this repo |
 
-## How the free API-Football plan is protected
-100 calls/day on the free plan, so the function caches everything in Neon and shares it between all friends:
-fixtures by date (30 min - 3 h), squads (24 h), line-ups (10 min), match state (2 min live, 30 min pre-match, kept
-once finished). A whole match costs about 55 calls, with a hard stop at 95/day. The free plan can't query by season,
-so fixtures are listed by date. Squads are used for the draw until line-ups are announced (about 1h before kick-off);
-the host can reopen and redraw then.
+## Where the football data comes from
+Everything (match lists by date, team/league search, squads, injuries, line-ups, live score and events) is read from the shared football-data
+database (`FOOTBALL_DATABASE_URL`). The football-data repo's loader is the only thing that talks to API-Football, so there is one set of calls
+and one source of truth for every app. Only competitions football-data loads (UK and the main European leagues, plus their cups) appear.
+Squads are used for the draw until line-ups are announced (about 1h before kick-off); the host can reopen and redraw then.
 
 ## Deploy (Cloudflare Pages)
 1. Pages > Create > Connect to Git > `73bobster/StattoSweepstake`. Build command: none. Build output directory: `public`.
 2. Settings > Variables and Secrets (Production): add **secrets** `DATABASE_URL` (Neon connection string) and
-   `API_FOOTBALL_KEY`. `NEON_JWKS_URL` comes from `wrangler.toml`.
+   `FOOTBALL_DATABASE_URL` (football-data connection string). `NEON_JWKS_URL` comes from `wrangler.toml`.
 3. Custom domains: `stattosweepstake.cobaltpinksoftware.com`.
 4. Neon: Auth > trusted origins must include that URL; Data API CORS must allow it (already set).
 
@@ -38,11 +37,5 @@ the host can reopen and redraw then.
 backends - `public/js/app.js` screens - `db/schema.sql` tables, RLS and RPC functions - `functions/` server code.
 
 
-## Live matches
-Live scores, events and line-ups come from the shared football-data database (view `ref.v_fixture_state`, read with `FOOTBALL_DATABASE_URL`),
-which the football-data repo's live loop keeps current from one API-Football call a minute on a home PC. The Pages Function only calls
-API-Football itself when football-data has nothing good enough for that match (loop stopped, competition not covered, finished game whose
-events aren't loaded yet), and then at most once per 5 minutes for everyone. There is no poller in this repo any more.
-
 ## Football reference data
-The shared football-data database (clubs, players, squads, fixtures, tables) is loaded by its own repository, **73bobster/football-data** (private), which holds the schema, the loaders, their tests and the PC launchers. This app only reads from it (squads for the draw, via `FOOTBALL_DATABASE_URL`).
+The shared football-data database (clubs, players, squads, fixtures, tables) is loaded by its own repository, **73bobster/football-data** (private), which holds the schema, the loaders, their tests and the PC launchers. This app only reads from it (everything, via `FOOTBALL_DATABASE_URL`).
