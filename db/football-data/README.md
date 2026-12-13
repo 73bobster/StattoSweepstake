@@ -38,8 +38,16 @@ Created 2026-11-21. Schema source: `db/football-data/001_schema.sql` (the same D
 - Top scorers in a season: join `player_season_stats` to `competition_seasons`, order by goals desc.
 - Career: all `player_season_stats` for a player ordered by season.
 
+## Match data (002_matches.sql, loaded by tools/load-matches.mjs on the home PC)
+- `fixtures(competition_season_id, round, kickoff, status, minute, home/away_club_id, goals, ht_*, venue_name, referee, events_at, lineups_at)`; provider id in `external_ids` entity `fixture`
+- `standings(competition_season_id, group_name, club_id, rank, played ... points, form, note)`
+- `injuries(club_id, player_name, player_id, fixture_id, kind, reason)` (only leagues where API-Football has them)
+- `fixture_events(fixture_id, seq, minute, club_id, type goal|own_goal|penalty|missed_penalty|yellow|red|sub|var, player, assist)`; `fixture_lineups` and `fixture_players` (starters, bench, on/off minutes)
+- Schedule: `setup` once (clubs, badges, stadiums, squads), `live` left running (daily load, then wakes only around games: one `live=all` call a minute for all leagues, line-ups ~75 min before kick-off, full detail when a game ends; leagues with games in the next 3 days are re-read every 3 hours so moved kick-offs are caught). Roughly 80 calls a day plus about 700 on a busy match day, against 7,500.
+- Read-only role `myteamcompanion_ro` can read these tables.
+
 ## Not here
-Fixtures and live match events (real-time tier, cached per app), user/game data, secrets.
+User/game data, secrets.
 
 ## Load order and sources
 1. nations, competitions, competition_seasons, clubs (API-Football Pro, from 2026-11)

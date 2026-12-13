@@ -4,8 +4,19 @@
 // API-Football calls per league-season: 1 (teams) + ~1 per 20 players. Stats come from /players?league&season&page.
 
 export const LOADER_LEAGUES = { 39: { tier: 1 }, 40: { tier: 2 }, 179: { tier: 1 }, 180: { tier: 2 } }; // PL, Championship, Scottish Prem, Scottish Champ
+// Everything the match-data loader covers (tools/load-matches.mjs). LOADER_LEAGUES above keeps its meaning: only those four get
+// full player season stats back to FIRST_SEASON. The rest get clubs, squads, fixtures, tables and injuries for the current season.
+// `expect` is checked against the name API-Football returns for the id, so a wrong id can never load another competition.
+const lg = (tier, expect, kind = 'league') => ({ tier, kind, expect });
+export const MATCH_LEAGUES = {
+  41: lg(3, /^league one$/i), 42: lg(4, /^league two$/i), 183: lg(3, /league one/i), 184: lg(4, /league two/i),
+  140: lg(1, /la liga/i), 78: lg(1, /bundesliga/i), 61: lg(1, /ligue 1/i), 135: lg(1, /serie a/i), 88: lg(1, /eredivisie/i), 144: lg(1, /pro league|jupiler/i),
+  45: lg(null, /fa cup/i, 'cup'), 48: lg(null, /(efl|league) cup/i, 'cup'), 46: lg(null, /trophy/i, 'cup'), 181: lg(null, /scottish.*cup|fa cup/i, 'cup'), 185: lg(null, /league cup/i, 'cup'),
+  2: lg(null, /champions league/i, 'cup'), 3: lg(null, /europa league/i, 'cup'), 848: lg(null, /conference league/i, 'cup'),
+};
+export const ALL_LEAGUES = { ...Object.fromEntries(Object.entries(LOADER_LEAGUES).map(([k, v]) => [k, { ...v, kind: 'league' }])), ...MATCH_LEAGUES };
 export const FIRST_SEASON = 2015;
-export const LAST_SEASON = 2026; // 2026 = 2026/27 (API-Football names a season by its start year)
+export const LAST_SEASON = Math.max(2026, new Date().getUTCFullYear() - (new Date().getUTCMonth() < 6 ? 1 : 0)); // 2026 = 2026/27 (API-Football names a season by its start year); rolls over each July
 export const LOAD_RESERVE = 1500; // the loader never uses the last 1,500 calls of the daily limit; those stay for live matches
 const PROVIDER = 'api-football';
 const ROLE = { Goalkeeper: 'GK', Defender: 'DEF', Midfielder: 'MID', Attacker: 'ATT', G: 'GK', D: 'DEF', M: 'MID', F: 'ATT' };
@@ -95,7 +106,7 @@ async function guard(ctx) {
 }
 
 export function validate({ league, season }) {
-  if (!LOADER_LEAGUES[league]) throw new Error('Unknown league');
+  if (!ALL_LEAGUES[league]) throw new Error('Unknown league');
   if (season !== undefined && !(season >= FIRST_SEASON && season <= LAST_SEASON)) throw new Error('Season out of range');
 }
 
@@ -105,11 +116,12 @@ export async function stepLeague(ctx, league) {
   await guard(ctx);
   const L = (await ctx.api(`/leagues?id=${league}`))?.[0];
   if (!L) throw new Error(`League ${league} not found`);
+  if (ALL_LEAGUES[league].expect && !ALL_LEAGUES[league].expect.test(L.league?.name || '')) throw new Error(`League ${league} is "${L.league?.name}", not what was expected - id not loaded`);
   const code = L.country?.code || L.country?.name || 'XX';
   await ctx.fsql('insert into ref.nations(code, name) values ($1, $2) on conflict (code) do update set name = excluded.name', [code, L.country?.name || code]);
   let cid = (await ctx.fsql(`select entity_id::text as id from ref.external_ids where entity = 'competition' and provider = '${PROVIDER}' and external_id = $1`, [String(league)]))[0]?.id;
   if (!cid) {
-    cid = (await ctx.fsql(`insert into ref.competitions(name, nation_code, kind, tier, level) values ($1, $2, 'league', $3::int, 'pro') returning id::text as id`, [L.league.name, code, LOADER_LEAGUES[league].tier]))[0].id;
+    cid = (await ctx.fsql(`insert into ref.competitions(name, nation_code, kind, tier, level) values ($1, $2, $3, $4::int, 'pro') returning id::text as id`, [L.league.name, code, ALL_LEAGUES[league].kind, ALL_LEAGUES[league].tier]))[0].id;
     await ctx.fsql(`insert into ref.external_ids(entity, entity_id, provider, external_id) values ('competition', $1::bigint, '${PROVIDER}', $2)`, [cid, String(league)]);
   }
   const seasons = (L.seasons || []).filter((s) => s.year >= FIRST_SEASON && s.year <= LAST_SEASON).map((s) => ({ year: s.year, start_d: date(s.start), end_d: date(s.end), is_current: !!s.current }));
