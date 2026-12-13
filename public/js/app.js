@@ -7,7 +7,9 @@ const S = { api: null, user: null, route: null, busy: false, error: '', toastTim
 const clone = (o) => JSON.parse(JSON.stringify(o));
 const esc = (s) => String(s ?? '').replace(/&(apos|#39|#x27|quot);/g, (m) => (m === '&quot;' ? '"' : "'")).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const initials = (n) => (n || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
-const FEATURED = [39, 40, 179, 180, 2, 3, 848, 140, 135, 78, 61, 88, 94, 1, 4, 5, 9, 45, 48, 143, 181, 253];
+// games that will not be played today cannot be picked for a sweepstake
+const OFF = ['PST', 'CANC', 'ABD'];
+const FEATURED = [39, 40, 179, 180, 2, 3, 848, 140, 135, 78, 61, 88, 94, 1, 4, 5, 9, 45, 48, 143, 181, 185, 253];
 
 // ------------------------------------------------------------------ helpers
 function crest(t, lg) {
@@ -298,7 +300,7 @@ function renderNew() {
     ${N.err ? `<div class="banner err">${esc(N.err)}</div>` : ''}
     ${N.fixtures === null ? '<div class="spinner"></div>' : `
       ${gs.map((g) => `<div class="league">${g.l.logo ? `<img class="crest" style="width:18px;height:18px" src="${esc(g.l.logo)}" alt="">` : ''}${esc(g.l.name)}<span class="muted small" style="text-transform:none">${esc(g.l.country || '')}</span></div>
-        <div class="gap-s">${g.items.map((f) => `<button class="fx ${sel?.id === f.id ? 'on' : ''}" data-act="pickfx" data-id="${f.id}"><span class="t">${timeStr(f.kickoff)}</span><span class="tm"><div>${crest(f.teams.home)} ${esc(f.teams.home.name)}</div><div>${crest(f.teams.away)} ${esc(f.teams.away.name)}</div></span>${f.status.short !== 'NS' ? `<span class="pill">${esc(f.status.short)}</span>` : ''}</button>`).join('')}</div>`).join('')}
+        <div class="gap-s">${g.items.map((f) => `<button class="fx ${sel?.id === f.id ? 'on' : ''}" ${OFF.includes(f.status?.short) ? 'disabled style="opacity:.5"' : `data-act="pickfx" data-id="${f.id}"`}><span class="t">${OFF.includes(f.status?.short) ? ({ PST: 'Postponed', CANC: 'Cancelled', ABD: 'Abandoned' })[f.status.short] : timeStr(f.kickoff)}</span><span class="tm"><div>${crest(f.teams.home)} ${esc(f.teams.home.name)}</div><div>${crest(f.teams.away)} ${esc(f.teams.away.name)}</div></span>${f.status.short !== 'NS' ? `<span class="pill">${esc(f.status.short)}</span>` : ''}</button>`).join('')}</div>`).join('')}
       ${!total ? `<p class="muted center">No matches found for this day${q ? ' and search' : ''}.</p>` : ''}
       ${!total && !q && !N.league && N.scope === 'mine' ? `<p class="center"><button class="ghost sm" data-act="scope" data-k="featured">Nothing from your favourites - show featured matches</button></p>` : ''}
       ${total > 120 ? `<p class="muted small center">Showing the first 120 of ${total} - search to narrow it down.</p>` : ''}`}
@@ -769,7 +771,7 @@ document.addEventListener('click', async (ev) => {
     // new
     case 'date': N.date = d.d; N.sel = null; return loadFixtures();
     case 'scope': N.scope = d.k; N.league = null; N.sel = null; return renderNew();
-    case 'pickfx': N.sel = N.fixtures.find((f) => String(f.id) === d.id); N.name = ''; renderNew(); return setTimeout(() => document.getElementById('sname')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
+    case 'pickfx': N.sel = N.fixtures.find((f) => String(f.id) === d.id && !OFF.includes(f.status?.short)); if (!N.sel) return; N.name = ''; renderNew(); return setTimeout(() => document.getElementById('sname')?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50);
     case 'step': {
       if (d.k === 'lcpu') { const cur = V.data.members.filter((m) => m.kind === 'cpu').length; const nn = Math.max(1, Math.min(7, cur + Number(d.d))); if (nn !== cur) { await S.api.setMembers(V.id, cpuNames(nn).map((n) => ({ name: n, kind: 'cpu' }))); await refreshSweep(); renderSweep(); } return; }
       const k = d.k, dlt = Number(d.d); const lim = { starters: [1, 8], subs: [0, 3], cpu: [1, 7] }[k]; N[k] = Math.max(lim[0], Math.min(lim[1], N[k] + dlt)); captureNew(); return renderNew(); }
