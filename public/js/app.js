@@ -99,45 +99,7 @@ function shell(inner, opts = {}) {
     </div>`;
 }
 
-const FF_LEAGUES = { 39: 'Premier League', 40: 'Championship', 179: 'Scottish Premiership', 180: 'Scottish Championship' };
-function footballDataSection() {
-  const f = S.ff || {};
-  return `<div class="sec">Football data</div>
-    <div class="card flat"><div class="small muted">Loads clubs, players and season stats into the shared football database (one-off; carries on where it stopped if interrupted).</div>
-      <div class="small" id="ffmsg" style="margin-top:6px">${esc(f.err ? 'Stopped: ' + f.err : f.msg || '')}</div>
-      ${f.running ? '' : `<button class="soft block" data-act="loadfootball" style="margin-top:8px">${f.done ? 'Check for more' : 'Load football data'}</button>`}</div>`;
-}
-async function runFootballLoad() {
-  if (S.ff?.running) return;
-  const say = (msg) => { S.ff.msg = msg; const el = document.getElementById('ffmsg'); if (el) el.textContent = msg; };
-  S.ff = { running: true, msg: 'Planning…' }; refreshSettings();
-  // One step, retried if API-Football says "slow down" (waits out the minute, then carries on).
-  const step = async (o) => {
-    for (let tries = 0; ; tries++) {
-      try { return await S.api.ffStep(o); } catch (e) {
-        if (!/per-minute limit/i.test(e.message) || tries >= 6) throw e;
-        const base = S.ff.msg; for (let s = 65; s > 0; s -= 5) { say(`API limit hit - waiting ${s}s, then carrying on (${base})`); await wait(5000); } say(base);
-      }
-    }
-  };
-  try {
-    const plan = await S.api.ffPlan();
-    for (const l of plan.leagues) { say(`Setting up ${FF_LEAGUES[l]}`); await step({ step: 'league', league: l }); }
-    for (const t of plan.todo) {
-      const lbl = `${FF_LEAGUES[t.league]} ${t.season}/${String(t.season + 1).slice(2)}`;
-      say(`${lbl}: clubs`); await step({ step: 'teams', ...t });
-      let page = 1, total = 1;
-      while (page <= total) { say(`${lbl}: players ${page}/${total}`); const r = await step({ step: 'players', ...t, page }); total = r.total; page++; }
-    }
-    const p2 = await S.api.ffPlan();
-    let n = 0; for (const team of p2.numbers) { say(`Shirt numbers ${++n}/${p2.numbers.length}`); await step({ step: 'numbers', team }); }
-    const c = (await S.api.ffPlan()).counts;
-    S.ff = { done: true, msg: `Done: ${c.players} players, ${c.clubs} clubs, ${c.stats} season records.` };
-  } catch (e) { S.ff = { err: e.message, msg: S.ff?.msg }; }
-  refreshSettings();
-}
 function refreshSettings() { if (document.querySelector('.modal-back')) { closeModal(); document.body.insertAdjacentHTML('beforeend', settingsModal()); } }
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- favourite leagues and teams (signed-in users)
 function favSection() {
@@ -175,7 +137,6 @@ function settingsModal() {
     <div class="small muted">Theme</div><div class="chips" style="flex-wrap:wrap">${THEMES.map(([k, l]) => `<div class="chip ${t === k ? 'on' : ''}" data-act="theme" data-k="${k}">${l}</div>`).join('')}</div>
     <div class="small muted" style="margin-top:10px">App colour</div><div class="chips" style="flex-wrap:wrap">${ACCENTS.map(([n, a, b]) => `<div class="swatch ${ac === n ? 'on' : ''}" title="${n}" data-act="accent" data-k="${n}" style="background:linear-gradient(135deg,${a} 50%,${b} 50%)"></div>`).join('')}</div>
     ${!u.guest ? favSection() : ''}
-    ${S.api.mode === 'neon' && !u.guest && S.admin ? footballDataSection() : ''}
     <div class="sec">Account</div>
     <div class="card flat"><div class="kv"><span>Signed in as</span><b>${esc(u.name || '—')}</b></div><div class="kv"><span>Email</span><b>${u.guest ? 'Guest (no email)' : esc(u.email || '')}</b></div></div>
     ${u.guest ? `<p class="small muted">You're playing as a guest on this device. Create an account from the sign-in page to keep your games on every device.</p>` : ''}
@@ -789,7 +750,6 @@ document.addEventListener('click', async (ev) => {
     case 'closesettings': if (el.classList.contains('modal-back') && ev.target !== el) return; return closeModal();
     case 'theme': localStorage.setItem('statto_theme', d.k); applyLook(); closeModal(); return document.body.insertAdjacentHTML('beforeend', settingsModal());
     case 'accent': localStorage.setItem('statto_accent', d.k); applyLook(); closeModal(); return document.body.insertAdjacentHTML('beforeend', settingsModal());
-    case 'loadfootball': runFootballLoad(); return;
     case 'favkind': S.favKind = d.k; return refreshSettings();
     case 'favadd': { const x = S.favRes?.[Number(d.i)]; if (!x) return; const P = S.prefs ||= { leagues: [], teams: [] }; const k = S.favKind === 'league' ? 'leagues' : 'teams';
       if (!P[k].some((y) => y.id === x.id)) P[k] = [...P[k], { id: x.id, name: x.name, logo: x.logo || '' }]; return saveFavs(); }
