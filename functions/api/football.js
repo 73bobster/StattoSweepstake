@@ -8,7 +8,6 @@
 // Plain variable (wrangler.toml): NEON_JWKS_URL
 import { verifyJwt } from '../_lib/jwt.js';
 import { makeSql } from '../_lib/neon.js';
-import * as fd from '../_lib/footballdata.js';
 import { stamp, ROLE, finished, normFixtureRow, normLineups, normState, unescapeDeep } from '../_lib/normalize.js';
 
 const API = 'https://v3.football.api-sports.io';
@@ -227,20 +226,6 @@ export async function onRequestPost({ request, env }) {
     }
 
     if (action === 'whoami') return json({ admin: isAdmin });
-    if (action === 'ffPlan' || action === 'ffStep') {
-      if (!isAdmin) return json({ error: 'Admin only' }, 403); // football-data loader (see functions/_lib/footballdata.js); switch off with LOADER_ENABLED once loaded
-      if (env.LOADER_ENABLED !== 'true') return json({ error: 'Football data loader is switched off' }, 403);
-      if (!env.FOOTBALL_DATABASE_URL) return json({ error: 'FOOTBALL_DATABASE_URL secret is not set yet' }, 503);
-      const ctx = { fsql: makeSql(env.FOOTBALL_DATABASE_URL), api: (p) => call(p), apiRaw: (p) => call(p, true), limit: dailyLimit,
-        usage: async () => Number((await sql('select coalesce(max(calls), 0)::text as calls from api_usage where day = (now() at time zone \'utc\')::date'))[0]?.calls || 0) };
-      if (action === 'ffPlan') return json(await fd.plan(ctx));
-      const league = Number(body.league), season = body.season === undefined ? undefined : Number(body.season);
-      if (body.step === 'league') return json(await fd.stepLeague(ctx, league));
-      if (body.step === 'teams') return json(await fd.stepTeams(ctx, league, season));
-      if (body.step === 'players') return json(await fd.stepPlayers(ctx, league, season, Math.max(1, Number(body.page) || 1)));
-      if (body.step === 'numbers') return json(await fd.stepNumbers(ctx, String(body.team)));
-      return json({ error: 'Unknown step' }, 400);
-    }
     if (action === 'apiStatus') {
       if (!isAdmin) return json({ error: 'Admin only' }, 403); // plan and quota of the key in use (never returns the key); /status is not metered by API-Football
       const r = await fetch(API + '/status', { headers: { 'x-apisports-key': env.API_FOOTBALL_KEY } });
