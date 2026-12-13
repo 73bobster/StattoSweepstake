@@ -38,11 +38,11 @@ the host can reopen and redraw then.
 backends - `public/js/app.js` screens - `db/schema.sql` tables, RLS and RPC functions - `functions/` server code.
 
 
-## Live matches: home poller (optional, recommended)
-API-Football throttles shared cloud IPs, which includes Cloudflare. `tools/poller.mjs` runs on a home computer, refreshes live matches
-once a minute in a single API call, and saves them to Neon (`api_cache` `state:<id>`, `fixture_state`) with a `poller:heartbeat`.
-The site reads that cache. If the poller stops (heartbeat older than 150 s) the Pages Function calls API-Football itself as before.
-Start it with `tools/run-poller.bat` (Windows).
+## Live matches
+Live scores, events and line-ups come from the shared football-data database (view `ref.v_fixture_state`, read with `FOOTBALL_DATABASE_URL`),
+which the football-data repo's live loop keeps current from one API-Football call a minute on a home PC. The Pages Function only calls
+API-Football itself when football-data has nothing good enough for that match (loop stopped, competition not covered, finished game whose
+events aren't loaded yet), and then at most once per 5 minutes for everyone. There is no poller in this repo any more.
 
 ## Football reference data
 The shared football-data database (clubs, players, squads, fixtures, tables) is loaded by its own repository, **73bobster/football-data** (private), which holds the schema, the loaders, their tests and the PC launchers. This app only reads from it (squads for the draw, via `FOOTBALL_DATABASE_URL`).
