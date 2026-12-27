@@ -46,7 +46,7 @@ export async function onRequestPost({ request, env }) {
       const date = String(body.date || '').match(/^\d{4}-\d{2}-\d{2}$/)?.[0];
       if (!date) return json({ error: 'Bad date' }, 400);
       const rows = await fd("select state::text as state from ref.v_fixture_state where (kickoff at time zone 'Europe/London')::date = $1::date order by kickoff, fixture_id", [date]);
-      const fixtures = rows.map((r) => { const s = JSON.parse(r.state); return { id: s.id, kickoff: s.kickoff, status: s.status, league: s.league, teams: s.teams, goals: s.goals }; });
+      const fixtures = rows.map((r) => { const s = JSON.parse(r.state); return { id: s.id, kickoff: s.kickoff, status: s.status, league: s.league, teams: s.teams, goals: s.goals, cards: (s.events || []).some((e) => e.type === 'Card') }; });
       return json({ fixtures, fetchedAt: new Date().toISOString() });
     }
 
