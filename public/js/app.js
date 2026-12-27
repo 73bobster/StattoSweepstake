@@ -267,6 +267,33 @@ async function viewNew() {
   renderNew();
   await loadFixtures();
 }
+// A match is offered until 10 minutes after kick-off, and only while there are no goals or cards: every event counts for points,
+// so anything that has already happened would be known to whoever is picking. The clock is checked too, in case the status is slow to update.
+const DONE = ['FT', 'AET', 'PEN', 'AWD', 'WO'];
+const GRACE_MIN = 10;
+function canOffer(f) {
+  const sh = f.status?.short;
+  if (DONE.includes(sh)) return false;
+  if (OFF.includes(sh)) return true; // shown greyed out as postponed or cancelled
+  if (Date.now() - Date.parse(f.kickoff) > GRACE_MIN * 60000 || (f.status?.elapsed ?? 0) > GRACE_MIN) return false;
+  return !f.cards && !((f.goals?.home ?? 0) + (f.goals?.away ?? 0));
+}
+const openFixtures = () => (N.fixtures || []).filter(canOffer);
+let listed = ''; // the matches on screen, so the list redraws when one drops off by the clock alone
+// Scores move on while the list is on screen (or the app is in the background): fetch again quietly, without disturbing typing or a set-up in progress.
+async function refreshFixtures() {
+  if (S.route?.[0] !== 'new' || document.hidden || !N.fixtures || N.sel || ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  const date = N.date;
+  try {
+    const fresh = await S.api.listFixtures(date);
+    if (date !== N.date || N.sel) return;
+    const same = JSON.stringify(fresh) === JSON.stringify(N.fixtures);
+    N.fixtures = fresh; N.err = '';
+    if (!same || openFixtures().map((f) => f.id).join() !== listed) renderNew();
+  } catch { /* keep what is on screen */ }
+}
+setInterval(refreshFixtures, 60000);
+document.addEventListener('visibilitychange', refreshFixtures);
 async function loadFixtures() {
   N.fixtures = null; renderNew();
   try { N.fixtures = await S.api.listFixtures(N.date); N.err = ''; } catch (e) { N.fixtures = []; N.err = e.message; }
@@ -275,7 +302,10 @@ async function loadFixtures() {
 function renderNew() {
   if (S.route?.[0] !== 'new') return;
   const days = Array.from({ length: 8 }, (_, i) => { const d = new Date(); d.setDate(d.getDate() + i); return d; });
-  let list = (N.fixtures || []).slice().sort((a, b) => new Date(a.kickoff) - new Date(b.kickoff));
+  const open = openFixtures();
+  listed = open.map((f) => f.id).join();
+  if (N.league && N.fixtures && !open.some((f) => f.league.id === N.league)) N.league = null;
+  let list = open.slice().sort((a, b) => new Date(a.kickoff) - new Date(b.kickoff));
   const q = N.q.trim().toLowerCase();
   const featuredCount = list.filter((f) => FEATURED.includes(f.league.id)).length;
   if (q) list = list.filter((f) => `${f.teams.home.name} ${f.teams.away.name} ${f.league.name} ${f.league.country}`.toLowerCase().includes(q));
@@ -286,7 +316,7 @@ function renderNew() {
   const groups = {};
   list.forEach((f) => (groups[f.league.id] ||= { l: f.league, items: [] }).items.push(f));
   const gs = Object.values(groups).sort((a, b) => (FEATURED.indexOf(a.l.id) + 1 || 999) - (FEATURED.indexOf(b.l.id) + 1 || 999) || a.l.name.localeCompare(b.l.name));
-  const lgMap = new Map(); (N.fixtures || []).forEach((f) => lgMap.set(f.league.id, f.league));
+  const lgMap = new Map(); open.forEach((f) => lgMap.set(f.league.id, f.league));
   const leaguesToday = [...lgMap.values()].sort((a, b) => (FEATURED.indexOf(a.id) + 1 || 999) - (FEATURED.indexOf(b.id) + 1 || 999) || a.name.localeCompare(b.name));
   const sel = N.sel;
   const cfg = { starters: N.starters, subs: N.subs, includeGK: N.gk };
@@ -294,14 +324,14 @@ function renderNew() {
   $app.innerHTML = shell(`
     <div class="sec" style="margin-top:0">1 · Pick a match</div>
     <div class="chips">${days.map((d) => `<div class="chip ${ymd(d) === N.date ? 'on' : ''}" data-act="date" data-d="${ymd(d)}">${d.toLocaleDateString([], { weekday: 'short' })}<small>${d.getDate()} ${d.toLocaleDateString([], { month: 'short' })}</small></div>`).join('')}</div>
-    <div class="chips" style="margin-top:10px">${[...(favCount() ? [['mine', '⭐ Mine']] : []), ['featured', 'Featured'], ['all', `All${N.fixtures ? ' (' + N.fixtures.length + ')' : ''}`]].map(([k, l]) => `<div class="chip ${!N.league && N.scope === k ? 'on' : ''}" data-act="scope" data-k="${k}" style="min-width:0;padding:8px 14px">${l}</div>`).join('')}</div>
+    <div class="chips" style="margin-top:10px">${[...(favCount() ? [['mine', '⭐ Mine']] : []), ['featured', 'Featured'], ['all', `All${N.fixtures ? ' (' + open.length + ')' : ''}`]].map(([k, l]) => `<div class="chip ${!N.league && N.scope === k ? 'on' : ''}" data-act="scope" data-k="${k}" style="min-width:0;padding:8px 14px">${l}</div>`).join('')}</div>
     ${leaguesToday.length > 1 ? `<select id="fxl" style="margin-top:8px"><option value="">All leagues</option>${leaguesToday.map((l) => `<option value="${l.id}" ${N.league === l.id ? 'selected' : ''}>${esc(l.name)}${l.country ? ' · ' + esc(l.country) : ''}</option>`).join('')}</select>` : ''}
     <input type="search" id="fxq" placeholder="Search team or league" value="${esc(N.q)}" style="margin:8px 0 10px">
     ${N.err ? `<div class="banner err">${esc(N.err)}</div>` : ''}
     ${N.fixtures === null ? '<div class="spinner"></div>' : `
       ${gs.map((g) => `<div class="league">${g.l.logo ? `<img class="crest" style="width:18px;height:18px" src="${esc(g.l.logo)}" alt="">` : ''}${esc(g.l.name)}<span class="muted small" style="text-transform:none">${esc(g.l.country || '')}</span></div>
         <div class="gap-s">${g.items.map((f) => `<button class="fx ${sel?.id === f.id ? 'on' : ''}" ${OFF.includes(f.status?.short) ? 'disabled style="opacity:.5"' : `data-act="pickfx" data-id="${f.id}"`}><span class="t">${OFF.includes(f.status?.short) ? ({ PST: 'Postponed', CANC: 'Cancelled', ABD: 'Abandoned' })[f.status.short] : timeStr(f.kickoff)}</span><span class="tm"><div>${crest(f.teams.home)} ${esc(f.teams.home.name)}</div><div>${crest(f.teams.away)} ${esc(f.teams.away.name)}</div></span>${f.status.short !== 'NS' ? `<span class="pill">${esc(f.status.short)}</span>` : ''}</button>`).join('')}</div>`).join('')}
-      ${!total ? `<p class="muted center">No matches found for this day${q ? ' and search' : ''}.</p>` : ''}
+      ${!total ? `<p class="muted center">${!q && N.fixtures.length && !open.length ? "No matches left to start on this day. Pick another day." : `No matches found for this day${q ? ' and search' : ''}.`}</p>` : ''}
       ${!total && !q && !N.league && N.scope === 'mine' ? `<p class="center"><button class="ghost sm" data-act="scope" data-k="featured">Nothing from your favourites - show featured matches</button></p>` : ''}
       ${total > 120 ? `<p class="muted small center">Showing the first 120 of ${total} - search to narrow it down.</p>` : ''}`}
     ${sel ? `
@@ -357,6 +387,12 @@ async function createSweep() {
   if (N.mode === 'onephone' && !members.length) return toast('Add at least one mate’s name');
   S.busy = true; renderNew();
   try {
+    // the match may have moved on while the set-up was being filled in
+    const latest = (await S.api.listFixtures(N.date).catch(() => [])).find((f) => f.id === sel.id) || sel;
+    if (!canOffer(latest)) {
+      S.busy = false; N.sel = null; toast('Too late for that match - pick another');
+      return loadFixtures();
+    }
     if (dname !== S.user.name) S.user = await S.api.auth.setName(dname);
     const drawConfig = { mode: N.mode, pick: N.pick, limit: N.limit, lineup: N.lineup, starters: N.starters, subs: N.subs, includeGK: N.gk };
     const s = await S.api.createSweepstake({ name, displayName: dname, fixture: sel, rules: N.rules, awards: N.awards, drawConfig, members });
