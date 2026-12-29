@@ -207,6 +207,7 @@ async function viewHome() {
         <div class="row between small muted" style="margin-top:4px"><span>${dayStr(s.fixture.kickoff)} · ${timeStr(s.fixture.kickoff)} · ${s.isHost ? 'you are the host' : s.hostName ? 'hosted by ' + esc(s.hostName) : ''}</span><button class="ghost sm" data-act="archive" data-id="${s.id}" data-on="${s.archived ? '' : '1'}">${s.archived ? 'Put back' : 'Remove from list'}</button></div>
       </div>`;
   $app.innerHTML = shell(`
+    <div class="center" style="margin-bottom:12px"><b>Game on!</b><div class="muted">Create, join or jump into a live match sweepstake, with friends or against bots.</div></div>
     <div class="row"><button class="grow" data-act="new">＋ New sweepstake</button></div>
     <div class="card stack" style="margin-top:12px">
       <label class="lbl" style="margin:0">Got an invite code?</label>
